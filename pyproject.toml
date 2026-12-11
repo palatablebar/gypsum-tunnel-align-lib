@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gypsum-tunnel-align"
+version = "0.1.0"
+description = "Batch-invariant multi-deck steam drying tunnel moisture aggregation and scorching isolation for fiber-gypsum board lines"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

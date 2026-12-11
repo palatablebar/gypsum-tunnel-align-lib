@@ -1,0 +1,2 @@
+# Pure Python 3.11 standard library project.
+# No third-party packages are required.
