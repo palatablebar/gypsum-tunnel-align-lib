@@ -22,7 +22,7 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {
         "method": "POST",
         "path": "/api/v1/dryer/decks",
-        "summary": "Submit a multi-deck moisture batch or retract a committed batch",
+        "summary": "Submit a batch, out-of-order fragments (fragment_id/index/total), or retract a batch",
     },
     {
         "method": "GET",
@@ -38,6 +38,11 @@ API_ROUTES: tuple[dict[str, str], ...] = (
         "method": "POST",
         "path": "/api/v1/dryer/rollback",
         "summary": "Switch or roll back active dryer rule version with optimistic locking",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/dryer/recover",
+        "summary": "Re-run recovery: rebuild valve projection from the ledger and reload pending fragments",
     },
 )
 
@@ -80,6 +85,8 @@ class DryerHTTPDispatcher:
                 return self._handle_post_decks(body)
             if upper_method == "POST" and path == "/api/v1/dryer/rollback":
                 return self._handle_post_rollback(body)
+            if upper_method == "POST" and path == "/api/v1/dryer/recover":
+                return (HTTPStatus.OK, self._orchestrator.recover())
             return (
                 HTTPStatus.NOT_FOUND,
                 {"error": "not_found", "method": upper_method, "path": path},
@@ -102,6 +109,13 @@ class DryerHTTPDispatcher:
             raise ValueError("Request JSON payload must be an object")
         return data
 
+    @staticmethod
+    def _pick_field(payload: dict[str, Any], *names: str) -> Any:
+        for name in names:
+            if name in payload and payload[name] is not None:
+                return payload[name]
+        return None
+
     def _handle_post_decks(self, body: bytes | None) -> tuple[int, dict[str, Any]]:
         payload = self._parse_json_body(body)
         batch_key = str(payload.get("batch_key", "")).strip()
@@ -111,9 +125,15 @@ class DryerHTTPDispatcher:
         action = str(payload.get("action", "commit")).strip().lower()
         if action == "retract":
             rule_version = payload.get("rule_version")
+            epoch_raw = self._pick_field(payload, "expected_lock_epoch", "expected_epoch")
+            expected_epoch = None if epoch_raw is None else int(epoch_raw)
+            strict_raw = payload.get("strict", False)
+            strict = bool(strict_raw) if not isinstance(strict_raw, str) else strict_raw.strip().lower() not in ("0", "false", "no")
             res = self._orchestrator.retract_deck_batch(
                 batch_key=batch_key,
                 rule_version=None if rule_version is None else str(rule_version),
+                expected_lock_epoch=expected_epoch,
+                strict=strict,
             )
             return (HTTPStatus.OK, res)
 
@@ -126,12 +146,54 @@ class DryerHTTPDispatcher:
         epoch_raw = payload.get("expected_lock_epoch")
         expected_epoch = None if epoch_raw is None else int(epoch_raw)
         apply_step = bool(payload.get("apply_valve_step", True))
+
+        # Fragment topology accepts the canonical names plus common aliases and a nested
+        # {"fragment": {"id", "index", "total", "finalize"}} object.
+        nested = payload.get("fragment")
+        nested = nested if isinstance(nested, dict) else {}
+        fragment_id = self._pick_field(
+            payload, "fragment_id", "part_id", "chunk_id", "fragmentId",
+        ) or nested.get("id") or nested.get("fragment_id")
+        index_raw = self._pick_field(
+            payload, "fragment_index", "part_index", "chunk_index", "fragmentIndex", "index",
+        )
+        if index_raw is None:
+            index_raw = nested.get("index") or nested.get("fragment_index")
+        total_raw = self._pick_field(
+            payload, "fragment_total", "part_total", "chunk_total", "fragmentTotal",
+            "total_parts", "parts_total",
+        )
+        if total_raw is None:
+            total_raw = nested.get("total") or nested.get("fragment_total")
+        finalize_raw = self._pick_field(
+            payload, "finalize", "is_final", "final", "last",
+        )
+        if finalize_raw is None:
+            finalize_raw = nested.get("finalize")
+        fragment_index = None if index_raw is None else int(index_raw)
+        fragment_total = None if total_raw is None else int(total_raw)
+        finalize = None if finalize_raw is None else bool(finalize_raw)
+        allow_late = bool(self._pick_field(payload, "allow_late_supplement", "late", "allow_late"))
+        retention_mode = self._pick_field(payload, "retention_mode", "retention")
+
+        # Optional shared logical group: distinct per-part batch_keys may share one group key.
+        group_key = self._pick_field(payload, "group_key", "logical_batch_key", "batch_group", "group_id")
+        logical_key = str(group_key).strip() if group_key else batch_key
+        if group_key and not fragment_id:
+            fragment_id = batch_key
+
         res = self._orchestrator.submit_deck_batch(
-            batch_key=batch_key,
+            batch_key=logical_key,
             samples=samples,
             watermark_ts=watermark_ts,
             expected_lock_epoch=expected_epoch,
             apply_valve_step=apply_step,
+            fragment_id=None if fragment_id is None else str(fragment_id),
+            fragment_index=fragment_index,
+            fragment_total=fragment_total,
+            finalize=finalize,
+            allow_late_supplement=allow_late,
+            retention_mode=None if retention_mode is None else str(retention_mode),
         )
         return (HTTPStatus.OK, res)
 

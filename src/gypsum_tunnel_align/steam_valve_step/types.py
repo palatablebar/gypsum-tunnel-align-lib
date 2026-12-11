@@ -61,6 +61,7 @@ class ValveAccumState:
             "step_index": self.step_index,
             "micro_batches_folded": self.micro_batches_folded,
             "zone_counts": dict(sorted(self.zone_counts.items())),
+            "zone_grad_sums_q": {k: str(v) for k, v in sorted(self.zone_grad_sums_q.items())},
             "openings_pct": dict(sorted(self.openings_pct.items())),
         }
 

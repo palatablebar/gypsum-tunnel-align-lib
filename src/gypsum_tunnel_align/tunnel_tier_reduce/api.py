@@ -110,6 +110,27 @@ def accumulator_from_checkpoint(row: TierCheckpointRow) -> TierAccumulator:
     )
 
 
+def accumulator_from_delta(rule_version: str, delta: TierDeltaPayload) -> TierAccumulator:
+    """Rebuild a TierAccumulator from a ledger delta payload (exact integer state)."""
+    return TierAccumulator(
+        rule_version, delta.zone_id, delta.deck_level, delta.active_count,
+        delta.anchor_wetness_q, delta.anchor_temp_q, delta.sum_wet_dev_q, delta.sum_wet_sq_q,
+        delta.sum_temp_dev_q, delta.sum_temp_sq_q, delta.sum_valve_grad_q,
+    )
+
+
+def snapshot_from_deltas(
+    rule_version: str, deltas: Iterable[TierDeltaPayload]
+) -> TierReductionSnapshot:
+    """Materialize a canonical snapshot from an arbitrary-order sequence of ledger deltas."""
+    acc_map = {
+        (d.zone_id, d.deck_level): accumulator_from_delta(rule_version, d)
+        for d in deltas
+        if d.active_count > 0
+    }
+    return merge_tier_maps([acc_map], rule_version)
+
+
 def _snapshot_digest(rule_version: str, accumulators: Mapping[tuple[str, int], TierAccumulator]) -> str:
     canonical = [
         [

@@ -7,6 +7,7 @@ import json
 import sys
 from typing import Sequence
 
+from gypsum_tunnel_align.batch_assembly.api import run_recovery_drill, run_retention_benchmark
 from gypsum_tunnel_align.board_batch_replay.api import (
     run_fault_replay,
     run_scaling_benchmark,
@@ -37,6 +38,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify five-mode batch parity, watermark gating, locking, retraction, and rollback",
     )
     fault_p.add_argument("--seed", type=int, default=9909, help="Deterministic RNG seed")
+
+    drill_p = sub.add_parser(
+        "recovery-drill",
+        aliases=["recovery"],
+        help="Exercise restart recovery, shuffled-fragment valve parity, late fragments, and concurrent retract conflict",
+    )
+    drill_p.add_argument("--seed", type=int, default=9909, help="Deterministic RNG seed")
+
+    retention_p = sub.add_parser(
+        "retention-bench",
+        help="Benchmark delta_only/bounded/full sample retention against latency, memory, and valve parity budgets",
+    )
+    retention_p.add_argument("--items", type=int, default=1200, help="Total board samples")
+    retention_p.add_argument("--fragments", type=int, default=8, help="Fragment count per logical batch")
+    retention_p.add_argument("--seed", type=int, default=9909, help="Deterministic RNG seed")
 
     serve_p = sub.add_parser("serve", help="Start pure-stdlib HTTP alignment API server")
     serve_p.add_argument("--host", type=str, default="0.0.0.0", help="Bind host")
@@ -70,6 +86,16 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, object] |
     if args.command in ("fault-replay", "fuzz"):
         rep = run_fault_replay(seed=args.seed)
         return (0 if rep.all_passed else 1, rep.to_dict())
+
+    if args.command in ("recovery-drill", "recovery"):
+        drill = run_recovery_drill(seed=args.seed)
+        return (0 if drill.all_passed else 1, drill.to_dict())
+
+    if args.command == "retention-bench":
+        report = run_retention_benchmark(
+            total_items=args.items, fragment_count=args.fragments, seed=args.seed
+        )
+        return (0, report.to_dict())
 
     if args.command == "serve":
         orch = GypsumTunnelOrchestrator(db_path=args.db)

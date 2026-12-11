@@ -17,14 +17,20 @@ deck_board_ingest ─────┬──► core_wetness_align
                        │
 dryer_ckpt_store ──────┼──► tunnel_tier_reduce ──┬──► steam_valve_step
                        │                         │
-                       └─────────────────────────┴──► calcine_drift_guard
+                       ├─────────────────────────┴──► calcine_drift_guard
+                       │
+                       └──► batch_assembly ──►（复用 ingest / store / reduce / valve 契约）
                                                               │
-               (all 6 upstream modules) ──────────────────────┴──► board_batch_replay
+               (all upstream modules) ────────────────────────┴──► board_batch_replay
                                                                           │
                                                     orchestrator ◄────────┘
                                                       │       │
                                                   http_api   cli
 ```
+
+`batch_assembly` 是第 8 个独立子包，拥有逻辑批片段装配、启动恢复与样本保留预算；
+它只依赖其他子包的公共外观（`types.py`/`api.py`/`__init__.py`），不被底层
+领域模块反向依赖，DAG 无环。
 
 约束原则：
 - 任意子包只能导入其他子包的公共外观文件（`__init__.py`、`types.py`、`api.py`）。
@@ -63,12 +69,26 @@ dryer_ckpt_store ──────┼──► tunnel_tier_reduce ──┬─�
 
 ### 3.5 SQLite WAL 检查点与乐观锁（`dryer_ckpt_store`）
 
-- 持久化表包括 `dryer_rule_versions`、`deck_commits` 与 `tier_checkpoints`，大整数定点累加值以十进制字符串保存于 `TEXT` 列，避免 SQLite 64 位有符号整数溢出。
-- 所有写入事务显式执行 `BEGIN IMMEDIATE`，支持 `expected_lock_epoch` 乐观锁检查、`batch_key` 幂等重放与精确撤回。
+- 持久化表包括 `dryer_rule_versions`、`deck_commits`（含 `commit_seq` 行序与 `valve_applied`）、`tier_checkpoints`，以及恢复体系的 `valve_checkpoints`、`batch_assemblies`、`batch_fragments`、`assembly_samples`；大整数定点累加值以十进制字符串保存于 `TEXT` 列，避免 SQLite 64 位有符号整数溢出。
+- 所有写入事务显式执行 `BEGIN IMMEDIATE`，支持 `expected_lock_epoch` 乐观锁检查、`batch_key` 幂等重放、严格 CAS 撤回（`retract_commit_strict`）与精确撤回；旧库启动时自动 `ALTER TABLE` 迁移新列。
 
 ### 3.6 流式 O(N) 内存约束
 
 - `TunnelTierReducer` 仅按 `(zone_id, deck_level)` 维护固定大小的整数状态桶，不保存全量历史明细数组，处理 N 条采样时内存占用保持线性受控。
+
+### 3.7 阀位账本投影、重启恢复与撤批反事实（`batch_assembly` + `steam_valve_step`）
+
+- 阀位不是独立易失状态，而是提交账本的纯投影：`rebuild_valve_controller(rule, folds)` 按 `deck_commits.rowid` 顺序对每个**未撤回且 `valve_applied=1`** 的逻辑批执行一次 `snapshot_from_deltas → accumulate_snapshot → apply_step`，精确复现开度、`step_index` 与衰减调度。
+- `valve_checkpoints` 表保存控制器完整快照（开度、步号、挂起 zone 计数/整数梯度、单调 `valve_epoch`），启动时先载入，再以账本重放调和（账本优先，愈合“提交后、快照前崩溃”窗口），随后回写快照。文件库 + 持久卷是跨进程重启恢复的前提。
+- 撤批采用“严格 CAS 事务回滚 tier delta + 整条阀轨迹重建”，而非对当前开度做反减：坏批之后批次的衰减步号在反事实世界中整体前移，只有重放能给出与“从未收到坏批”逐位一致的阀位。
+- 并发撤回：编排器 `RLock` 串行化临界区，存储层 `retract_commit_strict()` 以 `UPDATE ... WHERE retracted=0` 行计数与可选 `expected_lock_epoch` 裁决，落败方抛 `RetractionConflictError`（HTTP 409）；存储层保留幂等 `retract_commit` 供重放/补偿使用。
+
+### 3.8 乱序片段装配与分层样本保留（`batch_assembly`）
+
+- 同一逻辑批的片段携带 `fragment_id/index/total`（或 `finalize`）进入 `batch_assemblies/batch_fragments/assembly_samples`：先按 `sample_id` 跨片段去重，再把各片段的定点 delta 以整数加法合并为规范 delta；索引集齐（或显式定稿）时只写一条 `deck_commits`、只触发一次阀步进。重传片段（同 `fragment_id`）与重叠样本（同 `sample_id` 主键）均幂等。
+- 因此“乱序拆开送”与“整批送”走同一规范归约与同一阀步序列，浮点输出位级一致（测试断言 `max|Δ| == 0.0`）。已定稿批的迟到样本经 `allow_late_supplement` 进入 `<batch_key>#late-NNN` 补充账本，同样入账、可撤回。
+- 原始样本保留分三档并显式预算：`delta_only`（默认，仅整数 delta 与 sample_id 索引，控汽热路径零 payload 落盘）、`bounded`（按 `max_raw_bytes/max_raw_samples/keep_finalized_batches` 淘汰最老 payload，保留 delta 与去重索引）、`full`（全量 JSON 供策略重放/审计）。关键取舍：精确撤批与阀位重建只依赖可逆整数 delta，不依赖原始样本；原始读数是审计/换掩码重放的可选项，故可用预算淘汰而不破坏控制不变量。
+- 时延/内存防线：写入只在片段/批次边界以单事务批量 `executemany` + WAL `synchronous=NORMAL`；阀运算本身为 O(Z·D) 微秒级（64 样本/16 tier 实测约 11 µs/步），轨迹重建 O(批数·tier)（200 批约 18 ms，仅撤批时发生）；归约器与装配缓存不持有全量样本数组，4000 样本基准 traced 峰值约 0.9 MiB。实测三档 P95/磁盘/偏差见 [RECOVERY.md](RECOVERY.md) 第 6 节。
 
 ## 4. 二期演进预留钩子（Phase-2 Hooks）
 

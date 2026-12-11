@@ -14,4 +14,14 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m pytest -q
 ```
 
-请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`、`recovery-drill`、`retention-bench`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+
+重启恢复与分片/撤批阀对齐的完整验收可直接运行：
+
+```sh
+PYTHONPATH=src python3 -m gypsum_tunnel_align.cli recovery-drill --seed 9909
+PYTHONPATH=src python3 -m gypsum_tunnel_align.cli retention-bench --items 1200 --fragments 8
+```
+
+跨重启恢复演示务必让 `serve --db` 指向一个文件路径（不要用默认 `:memory:`），
+例如 `--db /tmp/dryer.db`；恢复语义与预算取舍见 [docs/RECOVERY.md](docs/RECOVERY.md)。

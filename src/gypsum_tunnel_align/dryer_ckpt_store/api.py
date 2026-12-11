@@ -8,16 +8,21 @@ import hashlib
 import json
 import sqlite3
 import threading
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from gypsum_tunnel_align.dryer_ckpt_store.types import (
+    AssemblyRow,
+    CommitFoldRow,
     CommitOutcome,
     DryerRuleVersion,
+    FragmentRow,
     OptimisticLockError,
     RetractOutcome,
+    RetractionConflictError,
     RuleVersionNotFoundError,
     TierCheckpointRow,
     TierDeltaPayload,
+    ValveCheckpointRow,
 )
 
 DEFAULT_RULE_V1 = DryerRuleVersion("v1.0-std-gypsum", 12.5, 175.0, 0.05, 4.0, 2.5, True, 1)
@@ -32,7 +37,8 @@ CREATE TABLE IF NOT EXISTS dryer_rule_versions (
 CREATE TABLE IF NOT EXISTS deck_commits (
     batch_key TEXT NOT NULL, rule_version TEXT NOT NULL, record_count INTEGER NOT NULL,
     retracted INTEGER NOT NULL DEFAULT 0, payload_digest TEXT NOT NULL, deltas_json TEXT NOT NULL,
-    committed_at TEXT NOT NULL, PRIMARY KEY (batch_key, rule_version),
+    committed_at TEXT NOT NULL, commit_seq INTEGER, valve_applied INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (batch_key, rule_version),
     FOREIGN KEY (rule_version) REFERENCES dryer_rule_versions(rule_version)
 );
 CREATE TABLE IF NOT EXISTS tier_checkpoints (
@@ -43,6 +49,39 @@ CREATE TABLE IF NOT EXISTS tier_checkpoints (
     updated_at TEXT NOT NULL, PRIMARY KEY (rule_version, zone_id, deck_level),
     FOREIGN KEY (rule_version) REFERENCES dryer_rule_versions(rule_version)
 );
+CREATE TABLE IF NOT EXISTS valve_checkpoints (
+    rule_version TEXT PRIMARY KEY, step_index INTEGER NOT NULL DEFAULT 0,
+    micro_batches_folded INTEGER NOT NULL DEFAULT 0, openings_json TEXT NOT NULL DEFAULT '{}',
+    pending_counts_json TEXT NOT NULL DEFAULT '{}', pending_grad_q_json TEXT NOT NULL DEFAULT '{}',
+    valve_epoch INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL,
+    FOREIGN KEY (rule_version) REFERENCES dryer_rule_versions(rule_version)
+);
+CREATE TABLE IF NOT EXISTS batch_assemblies (
+    batch_key TEXT NOT NULL, rule_version TEXT NOT NULL, status TEXT NOT NULL,
+    fragment_total INTEGER NOT NULL DEFAULT 0, fragment_count INTEGER NOT NULL DEFAULT 0,
+    sample_count INTEGER NOT NULL DEFAULT 0, active_count INTEGER NOT NULL DEFAULT 0,
+    watermark_ts INTEGER, merged_deltas_json TEXT NOT NULL DEFAULT '[]', assembly_digest TEXT NOT NULL DEFAULT '',
+    retention_mode TEXT NOT NULL DEFAULT 'delta_only', raw_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finalized_at TEXT,
+    PRIMARY KEY (batch_key, rule_version),
+    FOREIGN KEY (rule_version) REFERENCES dryer_rule_versions(rule_version)
+);
+CREATE TABLE IF NOT EXISTS batch_fragments (
+    fragment_id TEXT NOT NULL, batch_key TEXT NOT NULL, rule_version TEXT NOT NULL,
+    fragment_index INTEGER NOT NULL DEFAULT 0, sample_count INTEGER NOT NULL DEFAULT 0,
+    active_count INTEGER NOT NULL DEFAULT 0, delta_json TEXT NOT NULL, received_at TEXT NOT NULL,
+    PRIMARY KEY (batch_key, rule_version, fragment_id),
+    FOREIGN KEY (batch_key, rule_version) REFERENCES batch_assemblies(batch_key, rule_version)
+);
+CREATE TABLE IF NOT EXISTS assembly_samples (
+    batch_key TEXT NOT NULL, rule_version TEXT NOT NULL, sample_id TEXT NOT NULL,
+    fragment_id TEXT NOT NULL, zone_id TEXT NOT NULL, deck_level INTEGER NOT NULL, event_ts INTEGER NOT NULL,
+    payload_json TEXT, payload_bytes INTEGER NOT NULL DEFAULT 0, retained INTEGER NOT NULL DEFAULT 1,
+    ingested_active INTEGER NOT NULL DEFAULT 0, received_at TEXT NOT NULL,
+    PRIMARY KEY (batch_key, rule_version, sample_id),
+    FOREIGN KEY (batch_key, rule_version) REFERENCES batch_assemblies(batch_key, rule_version)
+);
+CREATE INDEX IF NOT EXISTS idx_assembly_samples_lookup ON assembly_samples(batch_key, rule_version, sample_id);
 """
 
 
@@ -68,9 +107,20 @@ class DryerCheckpointStore:
                 self._conn.execute("PRAGMA journal_mode = WAL;")
                 self._conn.execute("PRAGMA synchronous = NORMAL;")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_schema(self._conn)
             if self._conn.execute("SELECT COUNT(*) FROM dryer_rule_versions").fetchone()[0] == 0:
                 self.register_rule_version(DEFAULT_RULE_V1, activate=True)
                 self.register_rule_version(DEFAULT_RULE_V2, activate=False)
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """Add recovery-era columns to databases created by the initial snapshot."""
+        columns = {str(r["name"]) for r in conn.execute("PRAGMA table_info(deck_commits)").fetchall()}
+        if "commit_seq" not in columns:
+            conn.execute("ALTER TABLE deck_commits ADD COLUMN commit_seq INTEGER")
+        if "valve_applied" not in columns:
+            conn.execute("ALTER TABLE deck_commits ADD COLUMN valve_applied INTEGER NOT NULL DEFAULT 1")
+        conn.execute("UPDATE deck_commits SET commit_seq = rowid WHERE commit_seq IS NULL")
 
     def close(self) -> None:
         with self._lock:
@@ -180,6 +230,7 @@ class DryerCheckpointStore:
     def commit_tier_deltas(
         self, batch_key: str, rule_version: str, deltas: Sequence[TierDeltaPayload],
         payload_digest: str, expected_lock_epoch: int | None = None,
+        apply_valve_step: bool = True,
     ) -> CommitOutcome:
         """Idempotently commit fixed-point tier deltas under an optimistic lock check."""
         now = _utc_now()
@@ -193,17 +244,30 @@ class DryerCheckpointStore:
             if existing is not None:
                 return CommitOutcome(batch_key, rule_version, True, int(existing["record_count"]), self._compute_version_digest(conn, rule_version), int(rule_row["lock_epoch"]))
             total = sum(d.active_count for d in deltas)
+            next_seq = int(conn.execute("SELECT COALESCE(MAX(commit_seq), 0) + 1 FROM deck_commits").fetchone()[0])
             conn.execute(
-                "INSERT INTO deck_commits VALUES (?,?,?,0,?,?,?)",
-                (batch_key, rule_version, total, payload_digest, json.dumps([d.to_serializable() for d in deltas], separators=(",", ":")), now),
+                "INSERT INTO deck_commits "
+                "(batch_key, rule_version, record_count, retracted, payload_digest, deltas_json, "
+                "committed_at, commit_seq, valve_applied) VALUES (?,?,?,0,?,?,?,?,?)",
+                (batch_key, rule_version, total, payload_digest, json.dumps([d.to_serializable() for d in deltas], separators=(",", ":")),
+                 now, next_seq, 1 if apply_valve_step else 0),
             )
             self._apply_deltas(conn, rule_version, deltas, sign=1, now=now)
             return CommitOutcome(batch_key, rule_version, False, total, self._compute_version_digest(conn, rule_version), int(rule_row["lock_epoch"]))
 
-    def retract_commit(self, batch_key: str, rule_version: str) -> RetractOutcome:
-        """Atomically retract a committed batch's exact fixed-point deltas."""
+    def retract_commit(
+        self, batch_key: str, rule_version: str, expected_lock_epoch: int | None = None
+    ) -> RetractOutcome:
+        """Atomically retract a committed batch's exact fixed-point deltas (idempotent replay)."""
         now = _utc_now()
         with self._immediate_tx() as conn:
+            rule_row = conn.execute("SELECT * FROM dryer_rule_versions WHERE rule_version=?", (rule_version,)).fetchone()
+            if rule_row is None:
+                raise RuleVersionNotFoundError(f"Unknown rule_version: {rule_version}")
+            if expected_lock_epoch is not None and int(rule_row["lock_epoch"]) != expected_lock_epoch:
+                raise OptimisticLockError(
+                    f"Retract lock_epoch conflict: expected {expected_lock_epoch}, actual {rule_row['lock_epoch']}"
+                )
             row = conn.execute("SELECT * FROM deck_commits WHERE batch_key=? AND rule_version=?", (batch_key, rule_version)).fetchone()
             if row is None:
                 raise KeyError(f"Commit not found for batch_key={batch_key}, rule={rule_version}")
@@ -212,6 +276,40 @@ class DryerCheckpointStore:
             deltas = [TierDeltaPayload.from_serializable(x) for x in json.loads(str(row["deltas_json"]))]
             self._apply_deltas(conn, rule_version, deltas, sign=-1, now=now)
             conn.execute("UPDATE deck_commits SET retracted=1 WHERE batch_key=? AND rule_version=?", (batch_key, rule_version))
+            return RetractOutcome(batch_key, rule_version, False, int(row["record_count"]), self._compute_version_digest(conn, rule_version))
+
+    def retract_commit_strict(
+        self, batch_key: str, rule_version: str, expected_lock_epoch: int | None = None,
+    ) -> RetractOutcome:
+        """CAS-style retraction that rejects missing/already-retracted batches and stale epochs.
+
+        Concurrent strict retractions of the same batch serialize on ``BEGIN IMMEDIATE``;
+        the loser observes ``retracted=1`` and receives :class:`RetractionConflictError`.
+        """
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            rule_row = conn.execute("SELECT * FROM dryer_rule_versions WHERE rule_version=?", (rule_version,)).fetchone()
+            if rule_row is None:
+                raise RuleVersionNotFoundError(f"Unknown rule_version: {rule_version}")
+            if expected_lock_epoch is not None and int(rule_row["lock_epoch"]) != expected_lock_epoch:
+                raise OptimisticLockError(
+                    f"Retract lock_epoch conflict: expected {expected_lock_epoch}, actual {rule_row['lock_epoch']}"
+                )
+            row = conn.execute("SELECT * FROM deck_commits WHERE batch_key=? AND rule_version=?", (batch_key, rule_version)).fetchone()
+            if row is None:
+                raise KeyError(f"Commit not found for batch_key={batch_key}, rule={rule_version}")
+            if int(row["retracted"]) == 1:
+                raise RetractionConflictError(
+                    f"Batch {batch_key}@{rule_version} already retracted; concurrent/duplicate retraction rejected"
+                )
+            deltas = [TierDeltaPayload.from_serializable(x) for x in json.loads(str(row["deltas_json"]))]
+            self._apply_deltas(conn, rule_version, deltas, sign=-1, now=now)
+            cur = conn.execute(
+                "UPDATE deck_commits SET retracted=1 WHERE batch_key=? AND rule_version=? AND retracted=0",
+                (batch_key, rule_version),
+            )
+            if cur.rowcount != 1:
+                raise RetractionConflictError(f"Retraction CAS lost for batch_key={batch_key}, rule={rule_version}")
             return RetractOutcome(batch_key, rule_version, False, int(row["record_count"]), self._compute_version_digest(conn, rule_version))
 
     def load_tier_checkpoints(self, rule_version: str) -> tuple[TierCheckpointRow, ...]:
@@ -244,3 +342,237 @@ class DryerCheckpointStore:
     def version_digest(self, rule_version: str) -> str:
         with self._lock:
             return self._compute_version_digest(self._conn, rule_version)
+
+    # ------------------------------------------------------------------
+    # Durable valve projection (openings + pending gradient progress)
+    # ------------------------------------------------------------------
+
+    def save_valve_checkpoint(
+        self, rule_version: str, *, step_index: int, micro_batches_folded: int,
+        openings_pct: Mapping[str, float], zone_counts: Mapping[str, int],
+        zone_grad_sums_q: Mapping[str, int],
+    ) -> ValveCheckpointRow:
+        """Upsert the full valve controller snapshot for one rule version."""
+        now = _utc_now()
+        openings_json = json.dumps({k: float(v) for k, v in sorted(openings_pct.items())}, separators=(",", ":"))
+        counts_json = json.dumps({k: int(v) for k, v in sorted(zone_counts.items())}, separators=(",", ":"))
+        grads_json = json.dumps({k: str(int(v)) for k, v in sorted(zone_grad_sums_q.items())}, separators=(",", ":"))
+        with self._immediate_tx() as conn:
+            conn.execute(
+                "INSERT INTO valve_checkpoints "
+                "(rule_version, step_index, micro_batches_folded, openings_json, pending_counts_json, "
+                "pending_grad_q_json, valve_epoch, updated_at) VALUES (?,?,?,?,?,?,1,?) "
+                "ON CONFLICT(rule_version) DO UPDATE SET step_index=excluded.step_index, "
+                "micro_batches_folded=excluded.micro_batches_folded, openings_json=excluded.openings_json, "
+                "pending_counts_json=excluded.pending_counts_json, pending_grad_q_json=excluded.pending_grad_q_json, "
+                "valve_epoch=valve_checkpoints.valve_epoch+1, updated_at=excluded.updated_at",
+                (rule_version, int(step_index), int(micro_batches_folded), openings_json, counts_json, grads_json, now),
+            )
+            return self.load_valve_checkpoint(rule_version)  # type: ignore[return-value]
+
+    def load_valve_checkpoint(self, rule_version: str) -> ValveCheckpointRow | None:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM valve_checkpoints WHERE rule_version=?", (rule_version,)
+            ).fetchone()
+        if r is None:
+            return None
+        return ValveCheckpointRow(
+            rule_version=str(r["rule_version"]), step_index=int(r["step_index"]),
+            micro_batches_folded=int(r["micro_batches_folded"]),
+            openings_pct={k: float(v) for k, v in json.loads(str(r["openings_json"])).items()},
+            zone_counts={k: int(v) for k, v in json.loads(str(r["pending_counts_json"])).items()},
+            zone_grad_sums_q={k: int(v) for k, v in json.loads(str(r["pending_grad_q_json"])).items()},
+            valve_epoch=int(r["valve_epoch"]), updated_at=str(r["updated_at"]),
+        )
+
+    # ------------------------------------------------------------------
+    # Logical batch reassembly (out-of-order fragments + sample retention)
+    # ------------------------------------------------------------------
+
+    def save_assembly(self, row: AssemblyRow) -> None:
+        """Insert or update a batch assembly progress row."""
+        with self._immediate_tx() as conn:
+            conn.execute(
+                "INSERT INTO batch_assemblies "
+                "(batch_key, rule_version, status, fragment_total, fragment_count, sample_count, active_count, "
+                "watermark_ts, merged_deltas_json, assembly_digest, retention_mode, raw_bytes, "
+                "created_at, updated_at, finalized_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(batch_key, rule_version) DO UPDATE SET status=excluded.status, "
+                "fragment_total=excluded.fragment_total, fragment_count=excluded.fragment_count, "
+                "sample_count=excluded.sample_count, active_count=excluded.active_count, "
+                "watermark_ts=excluded.watermark_ts, merged_deltas_json=excluded.merged_deltas_json, "
+                "assembly_digest=excluded.assembly_digest, retention_mode=excluded.retention_mode, "
+                "raw_bytes=excluded.raw_bytes, updated_at=excluded.updated_at, finalized_at=excluded.finalized_at",
+                (row.batch_key, row.rule_version, row.status, row.fragment_total, row.fragment_count,
+                 row.sample_count, row.active_count, row.watermark_ts, row.merged_deltas_json, row.assembly_digest,
+                 row.retention_mode, row.raw_bytes, row.created_at, row.updated_at, row.finalized_at),
+            )
+
+    @staticmethod
+    def _to_assembly_row(r: sqlite3.Row) -> AssemblyRow:
+        return AssemblyRow(
+            batch_key=str(r["batch_key"]), rule_version=str(r["rule_version"]), status=str(r["status"]),
+            fragment_total=int(r["fragment_total"]), fragment_count=int(r["fragment_count"]),
+            sample_count=int(r["sample_count"]), active_count=int(r["active_count"]),
+            watermark_ts=None if r["watermark_ts"] is None else int(r["watermark_ts"]),
+            merged_deltas_json=str(r["merged_deltas_json"]), assembly_digest=str(r["assembly_digest"]),
+            retention_mode=str(r["retention_mode"]), raw_bytes=int(r["raw_bytes"]),
+            created_at=str(r["created_at"]), updated_at=str(r["updated_at"]),
+            finalized_at=None if r["finalized_at"] is None else str(r["finalized_at"]),
+        )
+
+    def get_assembly(self, batch_key: str, rule_version: str) -> AssemblyRow | None:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM batch_assemblies WHERE batch_key=? AND rule_version=?",
+                (batch_key, rule_version),
+            ).fetchone()
+        return self._to_assembly_row(r) if r is not None else None
+
+    def list_assemblies(self, status: str | None = None) -> tuple[AssemblyRow, ...]:
+        sql = "SELECT * FROM batch_assemblies"
+        params: tuple[Any, ...] = ()
+        if status is not None:
+            sql += " WHERE status=?"
+            params = (status,)
+        sql += " ORDER BY rowid ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return tuple(self._to_assembly_row(r) for r in rows)
+
+    def add_fragment(
+        self, *, fragment_id: str, batch_key: str, rule_version: str, fragment_index: int,
+        sample_count: int, active_count: int, delta_json: str,
+    ) -> bool:
+        """Insert a fragment ledger row; return False when the fragment id is a retransmit."""
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO batch_fragments "
+                "(fragment_id, batch_key, rule_version, fragment_index, sample_count, active_count, delta_json, received_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (fragment_id, batch_key, rule_version, int(fragment_index), int(sample_count),
+                 int(active_count), delta_json, now),
+            )
+            return cur.rowcount == 1
+
+    def list_fragments(self, batch_key: str, rule_version: str) -> tuple[FragmentRow, ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM batch_fragments WHERE batch_key=? AND rule_version=? "
+                "ORDER BY fragment_index ASC, rowid ASC",
+                (batch_key, rule_version),
+            ).fetchall()
+        return tuple(
+            FragmentRow(
+                fragment_id=str(r["fragment_id"]), batch_key=str(r["batch_key"]),
+                rule_version=str(r["rule_version"]), fragment_index=int(r["fragment_index"]),
+                sample_count=int(r["sample_count"]), active_count=int(r["active_count"]),
+                delta_json=str(r["delta_json"]), received_at=str(r["received_at"]),
+            )
+            for r in rows
+        )
+
+    def existing_assembly_sample_ids(self, batch_key: str, rule_version: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sample_id FROM assembly_samples WHERE batch_key=? AND rule_version=?",
+                (batch_key, rule_version),
+            ).fetchall()
+        return {str(r["sample_id"]) for r in rows}
+
+    def add_assembly_samples(self, rows: Sequence[tuple[Any, ...]]) -> int:
+        """Bulk-insert retained raw sample rows; duplicate sample ids are ignored."""
+        if not rows:
+            return 0
+        with self._immediate_tx() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO assembly_samples "
+                "(batch_key, rule_version, sample_id, fragment_id, zone_id, deck_level, event_ts, "
+                "payload_json, payload_bytes, retained, ingested_active, received_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+        return len(rows)
+
+    def count_assembly_samples(self, batch_key: str, rule_version: str) -> int:
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COUNT(*) FROM assembly_samples WHERE batch_key=? AND rule_version=?",
+                (batch_key, rule_version),
+            ).fetchone()[0])
+
+    def assembly_payload_bytes(self, batch_key: str, rule_version: str) -> int:
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COALESCE(SUM(payload_bytes), 0) FROM assembly_samples "
+                "WHERE batch_key=? AND rule_version=? AND retained=1",
+                (batch_key, rule_version),
+            ).fetchone()[0])
+
+    def retained_totals(self) -> tuple[int, int]:
+        """Return (retained sample rows with payload, total payload bytes)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(payload_bytes), 0) AS b FROM assembly_samples WHERE retained=1"
+            ).fetchone()
+        return int(row["n"]), int(row["b"])
+
+    def purge_assembly_payloads(self, batch_key: str, rule_version: str) -> int:
+        """Drop raw payloads for one assembly while keeping sample-id dedup index rows."""
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                "UPDATE assembly_samples SET payload_json=NULL, payload_bytes=0, retained=0 "
+                "WHERE batch_key=? AND rule_version=? AND retained=1",
+                (batch_key, rule_version),
+            )
+            conn.execute(
+                "UPDATE batch_assemblies SET raw_bytes=0, updated_at=? WHERE batch_key=? AND rule_version=?",
+                (_utc_now(), batch_key, rule_version),
+            )
+            return int(cur.rowcount)
+
+    def list_finalized_assemblies_for_eviction(self) -> tuple[AssemblyRow, ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM batch_assemblies WHERE status='finalized' ORDER BY finalized_at ASC, rowid ASC"
+            ).fetchall()
+        return tuple(self._to_assembly_row(r) for r in rows)
+
+    def load_assembly_sample_payloads(self, batch_key: str, rule_version: str) -> list[dict[str, Any]]:
+        """Load retained raw sample payloads for audit/recompute (only where retention kept them)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM assembly_samples WHERE batch_key=? AND rule_version=? "
+                "AND payload_json IS NOT NULL ORDER BY event_ts, sample_id",
+                (batch_key, rule_version),
+            ).fetchall()
+        return [json.loads(str(r["payload_json"])) for r in rows]
+
+    def list_commit_folds(self, rule_version: str | None = None) -> tuple[CommitFoldRow, ...]:
+        """Load ledger commits in true insertion (rowid) order with exact per-tier deltas."""
+        sql = (
+            "SELECT batch_key, rule_version, record_count, retracted, valve_applied, commit_seq, deltas_json "
+            "FROM deck_commits"
+        )
+        params: tuple[Any, ...] = ()
+        if rule_version is not None:
+            sql += " WHERE rule_version=?"
+            params = (rule_version,)
+        sql += " ORDER BY rowid ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        folds: list[CommitFoldRow] = []
+        for r in rows:
+            deltas = tuple(TierDeltaPayload.from_serializable(x) for x in json.loads(str(r["deltas_json"])))
+            seq = int(r["commit_seq"]) if r["commit_seq"] is not None else 0
+            folds.append(
+                CommitFoldRow(
+                    batch_key=str(r["batch_key"]), rule_version=str(r["rule_version"]),
+                    record_count=int(r["record_count"]), retracted=bool(int(r["retracted"])),
+                    valve_applied=bool(int(r["valve_applied"])) if r["valve_applied"] is not None else True,
+                    commit_seq=seq, deltas=deltas,
+                )
+            )
+        return tuple(folds)

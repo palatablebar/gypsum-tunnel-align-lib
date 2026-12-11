@@ -10,6 +10,10 @@ class OptimisticLockError(RuntimeError):
     """Raised when an expected lock version or epoch conflicts with persisted state."""
 
 
+class RetractionConflictError(OptimisticLockError):
+    """Raised when a strict retraction loses a concurrent race or the batch is already withdrawn."""
+
+
 class RuleVersionNotFoundError(KeyError):
     """Raised when a requested dryer rule version does not exist in the store."""
 
@@ -130,3 +134,84 @@ class RetractOutcome:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class ValveCheckpointRow:
+    """Durable steam-valve projection snapshot for one rule version.
+
+    The pending zone accumulator fields preserve folded-but-not-yet-stepped
+    micro-batch progress across process restarts.
+    """
+
+    rule_version: str
+    step_index: int
+    micro_batches_folded: int
+    openings_pct: dict[str, float]
+    zone_counts: dict[str, int]
+    zone_grad_sums_q: dict[str, int]
+    valve_epoch: int
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_version": self.rule_version,
+            "step_index": self.step_index,
+            "micro_batches_folded": self.micro_batches_folded,
+            "openings_pct": dict(sorted(self.openings_pct.items())),
+            "zone_counts": dict(sorted(self.zone_counts.items())),
+            "zone_grad_sums_q": {k: str(v) for k, v in sorted(self.zone_grad_sums_q.items())},
+            "valve_epoch": self.valve_epoch,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AssemblyRow:
+    """Durable reassembly state of one logical batch delivered as out-of-order fragments."""
+
+    batch_key: str
+    rule_version: str
+    status: str
+    fragment_total: int
+    fragment_count: int
+    sample_count: int
+    active_count: int
+    watermark_ts: int | None
+    merged_deltas_json: str
+    assembly_digest: str
+    retention_mode: str
+    raw_bytes: int
+    created_at: str
+    updated_at: str
+    finalized_at: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class FragmentRow:
+    """One accepted fragment of a logical batch."""
+
+    fragment_id: str
+    batch_key: str
+    rule_version: str
+    fragment_index: int
+    sample_count: int
+    active_count: int
+    delta_json: str
+    received_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class CommitFoldRow:
+    """One ledger commit replayed as a single canonical valve batch fold."""
+
+    batch_key: str
+    rule_version: str
+    record_count: int
+    retracted: bool
+    valve_applied: bool
+    commit_seq: int
+    deltas: tuple[TierDeltaPayload, ...]

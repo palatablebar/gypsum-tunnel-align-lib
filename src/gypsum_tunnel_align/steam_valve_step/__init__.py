@@ -1,8 +1,10 @@
-"""Steam regulating valve gradient accumulation, norm clipping, and version isolation."""
+"""Micro-batch steam valve gradient accumulation with clipping and version isolation."""
 
 from gypsum_tunnel_align.steam_valve_step.api import (
     SteamValveController,
     compute_valve_update_from_snapshot,
+    rebuild_valve_controller,
+    zone_contributions_from_deltas,
 )
 from gypsum_tunnel_align.steam_valve_step.types import (
     ValveAccumState,
@@ -20,4 +22,6 @@ __all__ = [
     "ValveStepResult",
     "ZoneValveUpdate",
     "compute_valve_update_from_snapshot",
+    "rebuild_valve_controller",
+    "zone_contributions_from_deltas",
 ]

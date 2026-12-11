@@ -6,4 +6,10 @@ services:
     environment:
       PYTHONPATH: /app/src
       PYTHONUNBUFFERED: "1"
+    volumes:
+      # Persist the SQLite WAL ledger + valve/fragment recovery tables across restarts.
+      - dryer-data:/app/data
     restart: unless-stopped
+
+volumes:
+  dryer-data:
